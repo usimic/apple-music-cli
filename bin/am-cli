@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""
+am - Apple Music CLI
+Manage Apple Music from the terminal
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, List, Tuple
+
+# Configuration
+STATE_FILE = Path.home() / ".am_state.json"
+MAX_RETRIES = 3
+RETRY_DELAY = 1.0
+
+
+@dataclass
+class SongResult:
+    """Result of a song import attempt."""
+    query: str
+    status: str  # 'added', 'not_found', 'error', 'skipped'
+    track_name: Optional[str] = None
+    artist: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+class AppleScriptRunner:
+    """Execute AppleScript with retry logic and proper escaping."""
+    
+    @staticmethod
+    def escape_string(s: str) -> str:
+        """Escape special characters for AppleScript strings."""
+        # Replace backslash first, then quotes
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+    
+    @classmethod
+    def run_with_retry(cls, script: str, retries: int = MAX_RETRIES) -> Tuple[bool, str, str]:
+        """Run AppleScript with retry logic."""
+        for attempt in range(retries):
+            success, stdout, stderr = cls._run(script)
+            if success:
+                return success, stdout, stderr
+            
+            if attempt < retries - 1:
+                print(f"  ⚠️  Retry {attempt + 1}/{retries}...")
+                time.sleep(RETRY_DELAY)
+        
+        return success, stdout, stderr
+    
+    @staticmethod
+    def _run(script: str) -> Tuple[bool, str, str]:
+        """Execute AppleScript."""
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        return result.returncode == 0, result.stdout.strip(), result.stderr.strip()
+
+
+class AppleMusicDriver:
+    """Driver for Apple Music app via AppleScript."""
+    
+    def __init__(self):
+        self.runner = AppleScriptRunner()
+    
+    def activate(self) -> bool:
+        """Activate Music app."""
+        script = 'tell application "Music" to activate'
+        success, _, _ = self.runner.run_with_retry(script)
+        return success
+    
+    def list_playlists(self) -> List[str]:
+        """List all user playlists."""
+        script = '''
+tell application "Music"
+    set output to {}
+    repeat with pl in user playlists
+        set end of output to name of pl
+    end repeat
+    return output
+end tell
+'''
+        success, stdout, stderr = self.runner.run_with_retry(script)
+        
+        if not success:
+            print(f"Error listing playlists: {stderr}")
+            return []
+        
+        # Parse AppleScript list format: {item1, item2, item3}
+        content = stdout.strip()
+        if content.startswith("{") and content.endswith("}"):
+            content = content[1:-1]
+        
+        if not content:
+            return []
+        
+        # Split by comma, but be careful with commas inside strings
+        # AppleScript quotes strings with quotes, and escapes internal quotes
+        # For MVP: simple split, will improve if needed
+        items = [item.strip().strip('"') for item in content.split(",")]
+        return [item for item in items if item]
+    
+    def create_playlist(self, name: str) -> bool:
+        """Create new playlist."""
+        safe_name = self.runner.escape_string(name)
+        script = f'''
+tell application "Music"
+    activate
+    make new user playlist with properties {{name:"{safe_name}"}}
+    return "Created"
+end tell
+'''
+        success, stdout, stderr = self.runner.run_with_retry(script)
+        if not success:
+            print(f"Error creating playlist: {stderr}")
+        return success
+    
+    def delete_playlist(self, name: str) -> bool:
+        """Delete playlist."""
+        safe_name = self.runner.escape_string(name)
+        script = f'''
+tell application "Music"
+    try
+        delete user playlist "{safe_name}"
+    on error
+        return "not found"
+    end try
+end tell
+'''
+        success, _, _ = self.runner.run_with_retry(script)
+        return success
+    
+    def get_playlist_tracks(self, name: str) -> List[str]:
+        """Get tracks in playlist."""
+        safe_name = self.runner.escape_string(name)
+        script = f'''
+tell application "Music"
+    try
+        set pl to user playlist "{safe_name}"
+        set tracks to {{}}
+        repeat with t in every track of pl
+            set track_info to (name of t) & " - " & (artist of t)
+            set end of tracks to track_info
+        end repeat
+        return tracks
+    on error
+        return {{}}
+    end try
+end tell
+'''
+        success, stdout, stderr = self.runner.run_with_retry(script)
+        
+        if not success or stdout == "{}":
+            return []
+        
+        # Parse results
+        content = stdout.strip()
+        if content.startswith("{") and content.endswith("}"):
+            content = content[1:-1]
+        
+        if not content:
+            return []
+        
+        # Split and clean
+        items = [item.strip().strip('"') for item in content.split(",")]
+        return [item for item in items if item]
+    
+    def add_song_to_playlist(self, playlist_name: str, search_term: str) -> Tuple[bool, str]:
+        """
+        Search library and add first match to playlist.
+        Returns: (success, message)
+        """
+        safe_playlist = self.runner.escape_string(playlist_name)
+        safe_search = self.runner.escape_string(search_term)
+        
+        script = f'''
+tell application "Music"
+    set target_playlist to user playlist "{safe_playlist}"
+    
+    -- Search library
+    set search_results to search library playlist 1 for "{safe_search}"
+    
+    if (count of search_results) > 0 then
+        set first_track to item 1 of search_results
+        set track_name to name of first_track
+        set track_artist to artist of first_track
+        
+        -- Add to playlist
+        try
+            duplicate first_track to target_playlist
+            return "Added: " & track_name & " - " & track_artist
+        on error errMsg
+            return "Error: " & errMsg
+        end try
+    else
+        return "Not found"
+    end if
+end tell
+'''
+        success, stdout, stderr = self.runner.run_with_retry(script)
+        
+        if not success:
+            return False, f"AppleScript error: {stderr}"
+        
+        if "Added:" in stdout:
+            return True, stdout
+        elif "Not found" in stdout:
+            return False, "Song not found in library"
+        else:
+            return False, stdout
+
+
+class ImportEngine:
+    """Import songs from file to playlist."""
+    
+    def __init__(self, driver: AppleMusicDriver):
+        self.driver = driver
+        self.state = self._load_state()
+    
+    def _load_state(self) -> dict:
+        """Load previous import state."""
+        if STATE_FILE.exists():
+            try:
+                with open(STATE_FILE, 'r') as f:
+                    return json.load(f)
+            except (json.JSONDecodeError, IOError):
+                pass
+        return {}
+    
+    def _save_state(self):
+        """Save current import state."""
+        try:
+            with open(STATE_FILE, 'w') as f:
+                json.dump(self.state, f, indent=2)
+        except IOError:
+            pass  # Non-critical
+    
+    def import_file(self, playlist_name: str, filepath: str, 
+                   skip_existing: bool = False) -> List[SongResult]:
+        """Import songs from file to playlist."""
+        
+        # Read songs file
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                songs = [line.strip() for line in f if line.strip()]
+        except FileNotFoundError:
+            print(f"❌ File not found: {filepath}")
+            return []
+        except IOError as e:
+            print(f"❌ Error reading file: {e}")
+            return []
+        
+        print(f"\n📁 Importing {len(songs)} songs to '{playlist_name}'\n")
+        
+        # Ensure Music app is active
+        print("🎵 Activating Music app...")
+        self.driver.activate()
+        time.sleep(0.5)
+        
+        # Get current playlist tracks (for deduplication)
+        print("📋 Loading current playlist...")
+        existing_tracks = self.driver.get_playlist_tracks(playlist_name)
+        existing_set = set(t.lower() for t in existing_tracks)
+        print(f"   Playlist has {len(existing_tracks)} songs\n")
+        
+        results = []
+        
+        for i, song_query in enumerate(songs, 1):
+            print(f"[{i:02d}/{len(songs):02d}] Searching: {song_query}")
+            
+            # Check if already exists
+            if skip_existing and song_query.lower() in existing_set:
+                result = SongResult(
+                    query=song_query,
+                    status="skipped",
+                    error_message="Already in playlist"
+                )
+                print(f"      ⏭️  Skipped (already exists)")
+            else:
+                # Try to add
+                success, message = self.driver.add_song_to_playlist(playlist_name, song_query)
+                
+                if success:
+                    result = SongResult(
+                        query=song_query,
+                        status="added",
+                        track_name=message
+                    )
+                    print(f"      ✅ {message}")
+                else:
+                    result = SongResult(
+                        query=song_query,
+                        status="error" if "Error:" in message else "not_found",
+                        error_message=message
+                    )
+                    print(f"      ❌ {message}")
+            
+            results.append(result)
+            
+            # Small delay to not overwhelm
+            time.sleep(0.3)
+        
+        # Print summary
+        print("\n" + "=" * 50)
+        print("📊 IMPORT SUMMARY")
+        print("=" * 50)
+        
+        added = sum(1 for r in results if r.status == "added")
+        not_found = sum(1 for r in results if r.status == "not_found")
+        errors = sum(1 for r in results if r.status == "error")
+        skipped = sum(1 for r in results if r.status == "skipped")
+        
+        print(f"\n   ✅ Added:      {added}")
+        print(f"   ❌ Not Found:  {not_found}")
+        print(f"   ⚠️  Errors:     {errors}")
+        print(f"   ⏭️  Skipped:    {skipped}")
+        print(f"\n   Total:        {len(results)}")
+        
+        # Save results
+        self._save_import_results(playlist_name, results)
+        
+        return results
+    
+    def _save_import_results(self, playlist_name: str, results: List[SongResult]):
+        """Save import results for later review."""
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        filename = f"am_import_{playlist_name.replace(' ', '_')}_{timestamp}.json"
+        filepath = Path.home() / filename
+        
+        try:
+            data = {
+                "playlist": playlist_name,
+                "timestamp": timestamp,
+                "results": [
+                    {
+                        "query": r.query,
+                        "status": r.status,
+                        "track_name": r.track_name,
+                        "artist": r.artist,
+                        "error": r.error_message
+                    }
+                    for r in results
+                ]
+            }
+            with open(filepath, 'w') as f:
+                json.dump(data, f, indent=2)
+            print(f"\n📝 Results saved to: {filepath}")
+        except IOError:
+            pass
+
+
+class AMCLI:
+    """Main CLI interface."""
+    
+    def __init__(self):
+        self.driver = AppleMusicDriver()
+    
+    def list_command(self):
+        """Handle list command."""
+        playlists = self.driver.list_playlists()
+        
+        if not playlists:
+            print("📂 No playlists found")
+            return
+        
+        print("\n📋 Your Playlists:")
+        print("-" * 30)
+        for i, pl in enumerate(playlists, 1):
+            print(f"  {i:2d}. {pl}")
+        print()
+    
+    def create_command(self, name: str):
+        """Handle create command."""
+        print(f"\n🎵 Creating playlist: {name}")
+        
+        if self.driver.create_playlist(name):
+            print("   ✅ Playlist created successfully\n")
+        else:
+            print("   ❌ Failed to create playlist\n")
+    
+    def delete_command(self, name: str):
+        """Handle delete command."""
+        print(f"\n🗑️  Deleting playlist: {name}")
+        
+        if self.driver.delete_playlist(name):
+            print("   ✅ Playlist deleted\n")
+        else:
+            print("   ⚠️  Playlist not found or could not delete\n")
+    
+    def show_command(self, name: str):
+        """Handle show command."""
+        print(f"\n📂 Playlist: {name}\n")
+        
+        tracks = self.driver.get_playlist_tracks(name)
+        
+        if not tracks:
+            print("   (empty)\n")
+            return
+        
+        print(f"   {len(tracks)} tracks:\n")
+        for i, track in enumerate(tracks, 1):
+            print(f"   {i:2d}. {track}")
+        print()
+    
+    def add_command(self, playlist: str, search: str):
+        """Handle add command."""
+        print(f"\n🔍 Searching: {search}")
+        print(f"   To playlist: {playlist}\n")
+        
+        success, message = self.driver.add_song_to_playlist(playlist, search)
+        
+        if success:
+            print(f"   ✅ {message}\n")
+        else:
+            print(f"   ❌ {message}\n")
+    
+    def import_command(self, playlist: str, filepath: str, skip: bool = False):
+        """Handle import command."""
+        engine = ImportEngine(self.driver)
+        engine.import_file(playlist, filepath, skip)
+        print()  # Final newline
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog='am',
+        description='Apple Music CLI - Manage your library from the terminal',
+        epilog='Example: am import "My Playlist" songs.txt'
+    )
+    
+    subparsers = parser.add_subparsers(dest='cmd', help='Commands')
+    
+    # list
+    list_parser = subparsers.add_parser('list', help='List all playlists')
+    
+    # create
+    create_parser = subparsers.add_parser('create', help='Create a new playlist')
+    create_parser.add_argument('name', help='Playlist name')
+    
+    # delete
+    delete_parser = subparsers.add_parser('delete', help='Delete a playlist')
+    delete_parser.add_argument('name', help='Playlist name')
+    
+    # show
+    show_parser = subparsers.add_parser('show', help='Show playlist contents')
+    show_parser.add_argument('name', help='Playlist name')
+    
+    # add
+    add_parser = subparsers.add_parser('add', help='Add a song to playlist')
+    add_parser.add_argument('playlist', help='Destination playlist')
+    add_parser.add_argument('search', help='Song to search for')
+    
+    # import
+    import_parser = subparsers.add_parser('import', help='Import songs from file')
+    import_parser.add_argument('playlist', help='Destination playlist')
+    import_parser.add_argument('file', help='File with song list')
+    import_parser.add_argument('--skip', action='store_true',
+                               help='Skip songs already in playlist')
+    
+    args = parser.parse_args()
+    
+    if not args.cmd:
+        parser.print_help()
+        sys.exit(0)
+    
+    cli = AMCLI()
+    
+    if args.cmd == 'list':
+        cli.list_command()
+    
+    elif args.cmd == 'create':
+        cli.create_command(args.name)
+    
+    elif args.cmd == 'delete':
+        cli.delete_command(args.name)
+    
+    elif args.cmd == 'show':
+        cli.show_command(args.name)
+    
+    elif args.cmd == 'add':
+        cli.add_command(args.playlist, args.search)
+    
+    elif args.cmd == 'import':
+        cli.import_command(args.playlist, args.file, args.skip)
+    
+    else:
+        parser.print_help()
+
+
+if __name__ == '__main__':
+    main()

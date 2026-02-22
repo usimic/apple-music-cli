@@ -1,0 +1,23 @@
+{
+  "name": "apple-music-cli",
+  "version": "1.0.0",
+  "description": "Manage Apple Music from the terminal via CLI",
+  "author": "OpenClaw",
+  "license": "MIT",
+  "keywords": ["apple-music", "music", "playlist", "cli", "applescript"],
+  "bin": {
+    "am": "./bin/am-cli"
+  },
+  "main": "./bin/am-cli",
+  "requires": {
+    "platform": ["darwin"],
+    "bins": ["osascript", "python3"]
+  },
+  "triggers": [
+    "apple music",
+    "music playlist",
+    "am cli",
+    "create playlist",
+    "import music"
+  ]
+}
